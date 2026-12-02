@@ -1,0 +1,145 @@
+name: Diagnose cached GDAL alternatives
+
+on:
+  push:
+    branches: [codex/ci-apt-restore-diagnostics]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  seed:
+    name: PR 2002 packages, cold cache
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: awalsh128/cache-apt-pkgs-action@v1.6.3
+        id: apt
+        with:
+          packages: gdal-bin libgdal-dev libnetcdf-dev netcdf-bin libhdf5-dev libkrb5-dev libblas3 liblapack3
+          add-repository: ppa:ubuntugis/ubuntugis-unstable
+          version: gdal-alternatives-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Verify cold install and package-owned files
+        run: |
+          set -euo pipefail
+          test "${{ steps.apt.outputs.cache-hit }}" = "false"
+          {
+            gdalinfo --version
+            dpkg-query -L libblas3 liblapack3
+            ls -l /usr/lib/x86_64-linux-gnu/libblas.so.3 /usr/lib/x86_64-linux-gnu/liblapack.so.3
+            readlink -f /usr/lib/x86_64-linux-gnu/libblas.so.3
+            readlink -f /usr/lib/x86_64-linux-gnu/liblapack.so.3
+            cat /var/lib/dpkg/info/libblas3:amd64.postinst
+            cat /var/lib/dpkg/info/liblapack3:amd64.postinst
+          } | tee "$RUNNER_TEMP/cold-package-evidence.txt"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v6
+      - name: Build and verify one GDAL wheel for both restore paths
+        run: |
+          set -euo pipefail
+          uv venv .venv --seed --python "$pythonLocation/bin/python"
+          uv pip install --python .venv/bin/python numpy setuptools wheel
+          .venv/bin/python -m pip wheel --no-build-isolation --no-deps --wheel-dir "$RUNNER_TEMP/gdal-wheelhouse" "GDAL[numpy]==$(gdal-config --version).*"
+          uv pip install --python .venv/bin/python "$RUNNER_TEMP/gdal-wheelhouse/"*.whl
+          .venv/bin/python -c "from osgeo import gdal, gdal_array; print('cold GDAL', gdal.__version__)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: matching-gdal-wheel
+          path: ${{ runner.temp }}/gdal-wheelhouse/*.whl
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cold-package-evidence
+          path: ${{ runner.temp }}/cold-package-evidence.txt
+
+  restore:
+    name: Warm cache, install scripts ${{ matrix.install-scripts }}
+    needs: seed
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        install-scripts: ["false", "true"]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Record fresh runner alternatives
+        run: |
+          {
+            cat /etc/os-release
+            dpkg-query -W libblas3 liblapack3 || true
+            ls -l /usr/lib/x86_64-linux-gnu/libblas.so.3 /usr/lib/x86_64-linux-gnu/liblapack.so.3 || true
+          } | tee "$RUNNER_TEMP/before-restore.txt"
+      - uses: awalsh128/cache-apt-pkgs-action@v1.6.3
+        id: apt
+        with:
+          packages: gdal-bin libgdal-dev libnetcdf-dev netcdf-bin libhdf5-dev libkrb5-dev libblas3 liblapack3
+          add-repository: ppa:ubuntugis/ubuntugis-unstable
+          version: gdal-alternatives-${{ github.run_id }}-${{ github.run_attempt }}
+          execute_install_scripts: ${{ matrix.install-scripts }}
+      - name: Require actual warm cache and record restored files
+        run: |
+          set -euo pipefail
+          test "${{ steps.apt.outputs.cache-hit }}" = "true"
+          {
+            ls -l /usr/lib/x86_64-linux-gnu/blas/libblas.so.3 /usr/lib/x86_64-linux-gnu/lapack/liblapack.so.3
+            ls -l /usr/lib/x86_64-linux-gnu/libblas.so.3 /usr/lib/x86_64-linux-gnu/liblapack.so.3 || true
+            update-alternatives --query libblas.so.3-x86_64-linux-gnu || true
+            update-alternatives --query liblapack.so.3-x86_64-linux-gnu || true
+          } | tee "$RUNNER_TEMP/after-restore.txt"
+      - name: Apply upstream GDAL soname setup
+        run: |
+          set -euo pipefail
+          gdal-config --version
+          LIBDIR=/usr/lib/x86_64-linux-gnu
+          ACTUAL=$(ls "$LIBDIR"/libgdal.so.[0-9]* | grep -E 'libgdal\.so\.[0-9]+$' | head -n1)
+          sudo ln -sf "$ACTUAL" "$LIBDIR/libgdal.so.38"
+          sudo ldconfig
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: matching-gdal-wheel
+          path: ${{ runner.temp }}/gdal-wheelhouse
+      - name: Install the same Python GDAL wheel in both restore paths
+        run: |
+          set -euo pipefail
+          uv venv .venv --seed --python "$pythonLocation/bin/python"
+          uv pip install --python .venv/bin/python numpy
+          uv pip install --python .venv/bin/python "$RUNNER_TEMP/gdal-wheelhouse/"*.whl
+      - name: Check native and Python loaders against expected result
+        env:
+          INSTALL_SCRIPTS: ${{ matrix.install-scripts }}
+        run: |
+          set +e
+          set -uo pipefail
+          gdalinfo --version > "$RUNNER_TEMP/native-gdal.txt" 2>&1
+          native_status=$?
+          .venv/bin/python -c "from osgeo import gdal, gdal_array; print('GDAL', gdal.__version__)" > "$RUNNER_TEMP/python-gdal.txt" 2>&1
+          python_status=$?
+          set -e
+          cat "$RUNNER_TEMP/native-gdal.txt" "$RUNNER_TEMP/python-gdal.txt"
+          printf 'native_status=%s python_status=%s install_scripts=%s\n' "$native_status" "$python_status" "$INSTALL_SCRIPTS" | tee "$RUNNER_TEMP/loader-status.txt"
+          if [ "$INSTALL_SCRIPTS" = false ]; then
+            test "$native_status" -ne 0 && test "$python_status" -ne 0
+            grep -Eq 'lib(blas|lapack)\.so\.3' "$RUNNER_TEMP/native-gdal.txt"
+            grep -Eq 'lib(blas|lapack)\.so\.3' "$RUNNER_TEMP/python-gdal.txt"
+          else
+            test "$native_status" -eq 0 && test "$python_status" -eq 0
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: warm-cache-evidence-${{ matrix.install-scripts }}
+          path: |
+            ${{ runner.temp }}/before-restore.txt
+            ${{ runner.temp }}/after-restore.txt
+            ${{ runner.temp }}/native-gdal.txt
+            ${{ runner.temp }}/python-gdal.txt
+            ${{ runner.temp }}/loader-status.txt
